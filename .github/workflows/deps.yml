@@ -3,146 +3,208 @@ name: Build deps for armv5-homeassistant
 on: 
   workflow_dispatch:
   repository_dispatch:
-    types: Build deps for armv5-homeassistant
+    types: [Build deps for armv5-homeassistant]
   
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - dockerfile: deps/anthropic/Dockerfile
-            dependency_name: anthropic
-          - dockerfile: deps/av/Dockerfile
-            dependency_name: av
-          - dockerfile: deps/cryptography/Dockerfile
-            dependency_name: cryptography
-          - dockerfile: deps/deebot-client/Dockerfile
-            dependency_name: deebot-client
-          - dockerfile: deps/elevenlabs/Dockerfile
-            dependency_name: elevenlabs
-          - dockerfile: deps/matrix-nio/Dockerfile
-            dependency_name: matrix-nio
-          - dockerfile: deps/numpy/Dockerfile
-            dependency_name: numpy
-          - dockerfile: deps/pandas/Dockerfile
-            dependency_name: pandas
-          - dockerfile: deps/orjson/Dockerfile
-            dependency_name: orjson
-          - dockerfile: deps/pynacl/Dockerfile
-            dependency_name: pynacl
-          - dockerfile: deps/zeroconf/Dockerfile
-            dependency_name: zeroconf
-          - dockerfile: deps/lxml/Dockerfile
-            dependency_name: lxml
-          - dockerfile: deps/uv/Dockerfile
-            dependency_name: uv
-          - dockerfile: deps/geocachingapi/Dockerfile
-            dependency_name: geocachingapi
-          - dockerfile: deps/slixmpp/Dockerfile
-            dependency_name: slixmpp
-          - dockerfile: deps/thinqconnect/Dockerfile
-            dependency_name: thinqconnect
-          - dockerfile: deps/pywaze/Dockerfile
-            dependency_name: pywaze
-
+  check:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.fetch.outputs.matrix }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
-
-      - name: Check if newer version is needed
+      - name: Build matrix for needed deps
+        id: fetch
+        env:
+          WHEELS_TOKEN: ${{ secrets.WHEELS_TOKEN }}
         run: |
-          export TAG=$(curl --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" \
-            https://api.github.com/repos/home-assistant/core/releases | jq -r 'first(map(select(.prerelease==false)) | first | .tag_name)')
+          chmod +x scripts/curl_github_api.sh
+          chmod +x scripts/get_hass_tag.sh
           
-          echo "HASS_TAG=$TAG" >> "$GITHUB_ENV"
+          TAG=$(./scripts/get_hass_tag.sh)
 
-          wget https://raw.githubusercontent.com/home-assistant/core/$TAG/homeassistant/package_constraints.txt
-          wget https://raw.githubusercontent.com/home-assistant/core/refs/tags/$TAG/requirements_all.txt
+          #
+          # Create merged requirements file
+          #
+          wget "https://raw.githubusercontent.com/home-assistant/core/$TAG/homeassistant/package_constraints.txt"
+          wget "https://raw.githubusercontent.com/home-assistant/core/refs/tags/$TAG/requirements_all.txt"
+
+          for REQ_FILE in package_constraints.txt requirements_all.txt; do
+            if [ ! -s "$REQ_FILE" ]; then
+              echo "$REQ_FILE missing or empty"
+              exit 1
+            fi
+          done
+          
           cat *.txt >> reqs.txt
           sed '/^#/d' reqs.txt > filtered_reqs.txt
           mv filtered_reqs.txt reqs.txt
 
-          export VER=$(cat reqs.txt | grep -m 1 -i "${{ matrix.dependency_name }}" | awk -F'=' '{print $NF}' | tr -d '\n')
+          #
+          # Collect deps from folder names in /deps
+          #
+          DEPS=()
+          for DEP_DIR in deps/*/; do
+            [ -d "$DEP_DIR" ] || continue
+            DEPS+=( "$(basename "$DEP_DIR")" )
+          done
 
-          export LINK=$(curl --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" \
-            "https://api.github.com/repos/rara64/armv5-homeassistant/actions/artifacts?per_page=1000&page=1" | jq -r 'first(.artifacts[] | select(.name == "${{ matrix.dependency_name }}") | .archive_download_url)')
-          curl -L -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" -o ${{ matrix.dependency_name }}.zip "$LINK" || echo 'Dependency download failed'
-          7z e ${{ matrix.dependency_name }}.zip -o./deps -y || echo 'Dependency extract failed'
+          ENTRIES=()
+          for NAME in "${DEPS[@]}"; do
+            #
+            # Find required version in merged requirements
+            #
+            VER=$( \
+              cat reqs.txt \
+              | grep -m 1 -i "$NAME" \
+              | awk -F'=' '{print $NF}' \
+              | tr -d '\n' \
+            )
 
-          export WHL_VER=$(cat ./deps/${{ matrix.dependency_name }}_version.txt)
-          echo "Wheel version: $WHL_VER"
-          echo "Expected version: $VER"
+            #
+            # Try to download current artifact version to compare
+            #
+            URL=$( \
+              ./scripts/curl_github_api.sh "https://api.github.com/repos/rara64/armv5-homeassistant/actions/artifacts?per_page=1000&page=1" \
+              | jq -r --arg name "$NAME" 'first(.artifacts[] | select(.name == $name and .expired == false) | .archive_download_url)' \
+            )
 
-          if [[ "$WHL_VER" == *"$VER"* ]]; then
-            echo "WHEELS_NEEDED=0" >> "$GITHUB_ENV"
-          else
-            echo "WHEELS_NEEDED=1" >> "$GITHUB_ENV"
-            echo "WHEEL_VER=$VER" >> "$GITHUB_ENV"
-          fi
-          
+            WHL_VER=""
+            if [ -n "$URL" ] && [ "$URL" != "null" ]; then
+            
+              if ./scripts/curl_github_api.sh "$URL" "$NAME".zip \
+                && 7z e "$NAME".zip -o./deps -y > /dev/null; then
+                
+                if [ -f "./deps/${NAME}_version.txt" ]; then
+                  WHL_VER=$(cat ./deps/${NAME}_version.txt)
+                fi
+              fi
+            fi
+            
+            echo "#"
+            echo "# $NAME"
+            echo "#"
+            echo "Wheel version: $WHL_VER"
+            echo "Expected version: $VER"
+
+            #
+            # Add build run to matrix if needed
+            #
+            if [[ "$WHL_VER" != *"$VER"* ]]; then
+              ENTRIES+=("$( \
+                jq -cn \
+                --arg name "$NAME" \
+                --arg ver "$VER" \
+                --arg docker "deps/$NAME/Dockerfile" \
+                --arg tag "$TAG" \
+                '{dependency_name: $name, dockerfile: $docker, version: $ver, hass_tag: $tag}' \
+              )")
+            fi
+          done
+
+          #
+          # Build a job matrix
+          #
+          MATRIX=$(jq -cn --jsonargs '$ARGS.positional' "${ENTRIES[@]}")
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+  build:
+    needs: check
+    if: (needs.check.outputs.matrix != '[]' && needs.check.outputs.matrix != '')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix: 
+        include: ${{ fromJson(needs.check.outputs.matrix) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        
       - name: Set up QEMU
-        if: ${{ env.WHEELS_NEEDED == 1 }}
         uses: docker/setup-qemu-action@v4
         with:
           platforms: arm
           image: tonistiigi/binfmt:qemu-v8.1.5
           
       - name: Set up Docker Buildx
-        if: ${{ env.WHEELS_NEEDED == 1 }}
         uses: docker/setup-buildx-action@v4
 
       - name: Build dependency
-        if: ${{ env.WHEELS_NEEDED == 1 }}
+        env:
+          WHEELS_TOKEN: ${{ secrets.WHEELS_TOKEN }}
+          WHEEL_VERSION: ${{ matrix.version }}
+          HASS_TAG: ${{ matrix.hass_tag }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
         run: |
-          export LINK=$(curl --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" \
-            "https://api.github.com/repos/rara64/armv5-homeassistant/actions/artifacts?per_page=1000&page=1" | jq -r 'first(.artifacts[] | select(.name == "maturin") | .archive_download_url)')
+          chmod +x scripts/curl_github_api.sh
           
-          curl -L -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" -o maturin.zip "$LINK" || { echo 'Maturin download failed'; exit 1; }
-          7z e maturin.zip -o./maturin -y || { echo 'Maturin extract failed'; exit 1; }
-
-          export CARGO_URL=$(curl --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" \
-            https://api.github.com/repos/rara64/armv5te-cargo/releases/latest | \
-            jq -r 'if .assets and (.assets | length > 0) then .assets[0].browser_download_url else empty end')
+          #
+          # Download prebuilt cargo from rara64/armv5te-cargo
+          #
           
-          wget $CARGO_URL -O cargo.deb || { echo 'Cargo download failed'; exit 1; }
+          ./scripts/curl_github_api.sh https://api.github.com/repos/rara64/armv5te-cargo/releases/latest \
+            | jq -r 'if .assets and (.assets | length > 0) then .assets[0].browser_download_url else error("no assets") end' \
+            | xargs -n 1 wget -O cargo.deb -q \
+            || { echo 'Cargo download failed'; exit 1; }
 
-          curl --silent https://api.github.com/repos/rara64/armv5te-rustc/releases/latest \
-          | jq -r '.assets[].browser_download_url' \
-          | xargs -n 1 wget -q
-
-          export LINK=$(curl --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" \
-            "https://api.github.com/repos/rara64/armv5-homeassistant/actions/artifacts?per_page=1000&page=1" \
-            | jq -r 'first(.artifacts[] | select(.name == "numpy") | .archive_download_url)')
+          #
+          # Download prebuilt rustc packages from rara64/armv5te-rustc
+          #
           
-          mkdir numpy
-          curl -L -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" -o numpy.zip "$LINK" || echo 'Numpy download failed'
-          7z e numpy.zip -o./numpy -y || echo 'Numpy extract failed'
+          ./scripts/curl_github_api.sh https://api.github.com/repos/rara64/armv5te-rustc/releases/latest \
+            | jq -r 'if .assets and (.assets | length > 0) then .assets[].browser_download_url else error("no assets") end' \
+            | xargs -n 1 wget -q \
+            || { echo 'Rustc download failed'; exit 1; }
 
-          export LINK=$(curl --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" \
-            "https://api.github.com/repos/rara64/armv5-homeassistant/actions/artifacts?per_page=1000&page=1" | jq -r 'first(.artifacts[] | select(.name == "anthropic") | .archive_download_url)')
-          mkdir anthropic
-          curl -L -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" -o anthropic.zip "$LINK" || echo 'Anthropic download failed'
-          7z e anthropic.zip -o./anthropic -y || echo 'Anthropic extract failed'
+          #
+          # Download & extract required wheels so we don't build them again as a prerequisite to another dependency
+          #
 
-          export LINK=$(curl --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" \
-            "https://api.github.com/repos/rara64/armv5-homeassistant/actions/artifacts?per_page=1000&page=1" | jq -r 'first(.artifacts[] | select(.name == "cryptography") | .archive_download_url)')
+          get_artifact() {
+              local REPO="$1"
+              local ARTIFACT_NAME="$2"
+              
+              local URL=$( \
+                ./scripts/curl_github_api.sh "https://api.github.com/repos/$REPO/actions/artifacts?per_page=1000&page=1" \
+                | jq -r --arg name "$ARTIFACT_NAME" 'first(.artifacts[] | select(.name == $name and .expired == false) | .archive_download_url)' \
+              )
+              
+              if [ -z "$URL" ]; then
+                echo "Fetching download link for $ARTIFACT_NAME failed"
+                return 0
+              fi
+              
+              ./scripts/curl_github_api.sh "$URL" "$ARTIFACT_NAME".zip || { echo "$ARTIFACT_NAME download failed"; }
+              7z e "$ARTIFACT_NAME".zip -o./"$ARTIFACT_NAME" -y || { echo "$ARTIFACT_NAME extract failed"; }
+          }
           
-          mkdir cryptography
-          curl -L -H "Authorization: token ${{ secrets.WHEELS_TOKEN }}" -o cryptography.zip "$LINK" || echo 'Cryptography download failed'
-          7z e cryptography.zip -o./cryptography -y || echo 'Cryptography extract failed'
-
+          get_artifact "rara64/armv5-homeassistant" "maturin"
+          get_artifact "rara64/armv5-homeassistant" "numpy"
+          get_artifact "rara64/armv5-homeassistant" "anthropic"
+          get_artifact "rara64/armv5-homeassistant" "cryptography"
+          
+          #
+          # Build a new wheel and include prebuilt files
+          #
+          
           export MATURIN_WHL="./maturin"
           export NUMPY_WHL="./numpy"
           export ANTHROPIC_WHL="./anthropic"
           export CRYPTOGRAPHY_WHL="./cryptography"
-
-          docker buildx build --load --tag wheels --build-arg MATURIN_WHL=$MATURIN_WHL --build-arg WHEEL_VER=${{ env.WHEEL_VER }} --build-arg NUMPY_WHL=$NUMPY_WHL --build-arg ANTHROPIC_WHL=$ANTHROPIC_WHL --build-arg CRYPTOGRAPHY_WHL=$CRYPTOGRAPHY_WHL --build-arg HASS_TAG=${{ env.HASS_TAG }} --platform linux/arm/v5 --allow security.insecure --no-cache -f ${{ matrix.dockerfile }} .
+          
+          docker buildx build --load --tag wheels \
+            --build-arg MATURIN_WHL="$MATURIN_WHL" \
+            --build-arg WHEEL_VER="$WHEEL_VERSION" \
+            --build-arg NUMPY_WHL="$NUMPY_WHL" \
+            --build-arg ANTHROPIC_WHL="$ANTHROPIC_WHL" \
+            --build-arg CRYPTOGRAPHY_WHL="$CRYPTOGRAPHY_WHL" \
+            --build-arg HASS_TAG="$HASS_TAG" \
+            --platform linux/arm/v5 --allow security.insecure --no-cache -f "$DOCKERFILE" .
 
       - name: Extract dependency
-        if: ${{ env.WHEELS_NEEDED == 1 }}
         shell: bash
+        env:
+          WHEEL_VERSION: ${{ matrix.version }}
+          WHEEL_NAME: ${{ matrix.dependency_name }}
         run: |
           docker create --name wheels wheels
           mkdir wheels
@@ -150,10 +212,15 @@ jobs:
           docker cp wheels:./wheels wheels || echo "./wheels - not found"
 
           find wheels/ -name "*.whl" -type f -exec mv {} wheels/ \;
-          echo ${{ env.WHEEL_VER }} >> ${{ matrix.dependency_name }}_version.txt
+          
+          if [ $(find wheels/ -name "*.whl" -type f | wc -l) -lt 1 ]; then
+            echo "Empty wheels folder!"
+            exit 1
+          fi
+          
+          echo "$WHEEL_VERSION" >> "${WHEEL_NAME}_version.txt"
 
       - name: Upload wheels
-        if: ${{ env.WHEELS_NEEDED == 1 }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.dependency_name }}
@@ -163,11 +230,17 @@ jobs:
     
   dispatch:
     needs: build
+    if: always() && (needs.build.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - name: Dispatch armv5-homeassistant
-        if: success()
+        env:
+          WHEELS_TOKEN: ${{ secrets.WHEELS_TOKEN }}
         run: |
           sleep 90
-          curl -XPOST -u "${{ secrets.DOCKER_USERNAME }}:${{ secrets.WHEELS_TOKEN }}" -H "Accept: application/vnd.github.everest-preview+json" -H "Content-Type: application/json" https://api.github.com/repos/rara64/armv5-homeassistant/dispatches --data '{"event_type": "Build armv5-homeassistant"}'
+          curl -f -XPOST \
+          -H "Authorization: Bearer $WHEELS_TOKEN" \
+          -H "Accept: application/vnd.github.everest-preview+json" \
+          -H "Content-Type: application/json" https://api.github.com/repos/rara64/armv5-homeassistant/dispatches \
+          --data '{"event_type": "Build armv5-homeassistant"}'
 
