@@ -139,7 +139,7 @@ jobs:
           HASS_TAG: ${{ matrix.hass_tag }}
           DOCKERFILE: ${{ matrix.dockerfile }}
         run: |
-          chmod +x scripts/curl_github_api.sh
+          chmod +x .github/scripts/curl_github_api.sh
           
           curl_github_api() {
             ./.github/scripts/curl_github_api.sh "$@"
