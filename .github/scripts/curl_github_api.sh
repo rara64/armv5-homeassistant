@@ -7,7 +7,7 @@ if [ -z "$WHEELS_TOKEN" ]; then
   exit 1
 fi
 
-args=( --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -H "Authorization: token $WHEELS_TOKEN" )
+args=( --retry 5 --retry-delay 5 --retry-connrefused --max-time 30 --silent -L -H "Authorization: token $WHEELS_TOKEN" )
 
 if [ -n "$2" ]; then
   args+=( -o "$2" )
