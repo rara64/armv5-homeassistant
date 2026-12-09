@@ -5,7 +5,7 @@ ARG PYTHON_VERSION
 
 RUN apt update && apt install -y -t trixie-backports \
     curl wget unzip jq rustc build-essential cmake autoconf pkg-config \
-    git bluez libffi-dev libssl-dev \
+    git bluez libffi-dev libssl-dev libgeos-dev \
     libjpeg-dev zlib1g-dev libopenjp2-7 libtiff6 libturbojpeg0-dev tzdata \
     libudev-dev libpcap-dev libyaml-dev libxml2 libxslt-dev automake \
     imagemagick libfreetype6-dev libgmp-dev \
