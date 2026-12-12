@@ -60,7 +60,7 @@ jobs:
             #
             VER=$( \
               cat reqs.txt \
-              | grep -m 1 -i "$NAME" \
+              | grep -m 1 -i "^${NAME}=" \
               | awk -F'=' '{print $NF}' \
               | tr -d '\n' \
             )
