@@ -1,7 +1,15 @@
 #!/bin/bash
 
 HOMEASSISTANT_TAG=$1
-WHEELS_LIST=('anthropic' 'av' 'cryptography' 'deebot' 'elevenlabs' 'matrix' 'numpy' 'meteorjson' 'pandas' 'pynacl' 'uv' 'zeroconf' 'lxml' 'geocachingapi' 'slixmpp' 'thinqconnect' 'pywaze')
+WHEELS_LIST=()
+
+#
+# Collect wheels (deps) from folder names in /deps
+#
+for DEP_DIR in deps/*/; do
+  [ -d "$DEP_DIR" ] || continue
+  WHEELS_LIST+=( "$(basename "$DEP_DIR")" )
+done
 
 #
 # Get package constraints for given homeassistant tag
@@ -20,7 +28,7 @@ mv filtered_reqs.txt reqs.txt
 declare -A REQUIRED_VERSION
 
 for wheel in "${WHEELS_LIST[@]}"; do
-  REQUIRED_VERSION[$wheel]=$(cat reqs.txt | grep -m 1 -i "${wheel}" | awk -F'=' '{print $NF}' | tr -d '\n')
+  REQUIRED_VERSION[$wheel]=$(cat reqs.txt | grep -m 1 -i "^${wheel}=" | awk -F'=' '{print $NF}' | tr -d '\n')
 done
 
 #
