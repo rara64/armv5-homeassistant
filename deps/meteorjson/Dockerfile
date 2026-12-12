@@ -28,5 +28,5 @@ RUN dpkg -i rust-std*.deb \
 # Create wheels folder for maturin builds
 RUN mkdir wheels
 
-# Build orjson
-RUN pip install --find-links . orjson==$WHEEL_VER
+# Build meteorjson
+RUN pip install --find-links . meteorjson==$WHEEL_VER
